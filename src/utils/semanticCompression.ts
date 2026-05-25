@@ -79,6 +79,10 @@ function isCodeLike(text: string): boolean {
   if (/\b(SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b/i.test(text)) return true
   if (/^\$\s/m.test(text) || /^\s*(sudo|apt|npm|yarn|pip|git|docker|kubectl|curl|wget)\s/m.test(text)) return true
   if (/```[\s\S]*```/m.test(text)) return true
+  // JSON objects with quoted keys embedded anywhere (e.g. "Here is the config:\n{\"name\":\"test\"}")
+  if (/\{\s*"[^"]*"\s*:/.test(text)) return true
+  // JSON arrays embedded anywhere (e.g. "The result:\n[{\"id\":1}]")
+  if (/\[\s*[\[{]/.test(text)) return true
   return false
 }
 
@@ -145,7 +149,13 @@ export function semanticCompress(
     methods.push('repeated_chars')
   }
   
-  compressed = compressed.replace(/\s+/g, ' ').trim()
+  // Whitespace normalization: collapse runs of whitespace to single spaces.
+  // When preserveMeaning is true and the content is code-like (contains JSON,
+  // YAML, code fences, etc.), skip this step so that newlines and indentation
+  // in structured data like embedded config blocks are not destroyed.
+  if (!(preserveMeaning && isCode)) {
+    compressed = compressed.replace(/\s+/g, ' ').trim()
+  }
   methods.push('whitespace')
   
   const compressedTokens = roughTokenCountEstimation(compressed)
