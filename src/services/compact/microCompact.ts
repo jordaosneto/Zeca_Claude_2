@@ -12,6 +12,7 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import { notifyCacheDeletion } from '../api/promptCacheBreakDetection.js'
+import { getContextWindowForModel } from '../../utils/context.js'
 import { roughTokenCountEstimation } from '../tokenEstimation.js'
 import {
   clearCompactWarningSuppression,
@@ -549,7 +550,8 @@ async function maybeSemanticCompression(messages: Message[]): Promise<Microcompa
     return sum + roughTokenCountEstimation(content)
   }, 0)
 
-  const contextWindow = 150000
+  const model = getMainLoopModel()
+  const contextWindow = getContextWindowForModel(model)
   const threshold = contextWindow * 0.85
 
   if (totalTokens > threshold) {

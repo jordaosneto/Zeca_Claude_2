@@ -90,6 +90,25 @@ version: 1.0`
     })
   })
 
+  describe('URL preservation with repeated characters', () => {
+    test('preserves repeated chars in URLs like --- and v1000', () => {
+      const text =
+        'Check out https://example.com/releases/v1000/assets/foo---bar for the download'
+      const result = compress(text)
+      expect(result.compressed).toContain('https://example.com/releases/v1000/assets/foo---bar')
+      // The URL should appear exactly as-is, not compressed to v10 or foo-bar
+      expect(result.compressed).toContain('v1000')
+      expect(result.compressed).toContain('foo---bar')
+    })
+
+    test('still compresses repeated chars when there is no URL', () => {
+      const text = 'The foo---bar feature is veeeeery slow'
+      const result = compress(text)
+      expect(result.compressed).toContain('foo-bar')
+      expect(result.compressed).toContain('very slow')
+    })
+  })
+
   describe('plain text compression still works', () => {
     test('collapses whitespace in conversational text without structured data', () => {
       const text = 'Hello   there!   How   are   you?'

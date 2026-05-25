@@ -145,8 +145,10 @@ export function semanticCompress(
     compressed = compressFormatting(compressed)
     methods.push('formatting')
     
-    compressed = compressRepeatedChars(compressed)
-    methods.push('repeated_chars')
+    if (!hasUrl) {
+      compressed = compressRepeatedChars(compressed)
+      methods.push('repeated_chars')
+    }
   }
   
   // Whitespace normalization: collapse runs of whitespace to single spaces.
