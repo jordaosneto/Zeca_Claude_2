@@ -85,4 +85,45 @@ describe('tokenCountWithEstimation — cachedMessageTokenEstimate regression', (
       tokenCountWithEstimation([msg, attachmentMsg] as any)
     }).not.toThrow()
   })
+
+  it('different attachments get different cache keys', () => {
+    const small = {
+      type: 'attachment',
+      attachment: {
+        type: 'opened_file_in_ide',
+        filename: 'a',
+      },
+    }
+    const large = {
+      type: 'attachment',
+      attachment: {
+        type: 'opened_file_in_ide',
+        filename: 'x'.repeat(2000),
+      },
+    }
+
+    // First call caches the small attachment estimate
+    const countSmall = tokenCountWithEstimation([small] as any)
+    // Second call should NOT reuse the small attachment's cache entry
+    const countLarge = tokenCountWithEstimation([large] as any)
+
+    expect(countLarge).not.toBe(countSmall)
+    // Large filename → larger message → larger token estimate
+    expect(countLarge).toBeGreaterThan(countSmall)
+  })
+
+  it('same attachment reused returns the same cached estimate', () => {
+    const msg = {
+      type: 'attachment',
+      attachment: {
+        type: 'opened_file_in_ide',
+        filename: 'unique-file.txt',
+      },
+    }
+
+    const first = tokenCountWithEstimation([msg] as any)
+    const second = tokenCountWithEstimation([msg] as any)
+
+    expect(second).toBe(first)
+  })
 })

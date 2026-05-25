@@ -33,7 +33,9 @@ export function getIncrementalTokenCounter(): IncrementalTokenCounter {
 
 function getMessageHash(message: Message): string {
   return createHash('sha256')
+    .update(message.type ?? '')
     .update(jsonStringify(message.message?.content ?? ''))
+    .update(jsonStringify(message.attachment ?? ''))
     .digest('hex')
     .slice(0, 16)
 }
