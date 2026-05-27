@@ -127,6 +127,20 @@ describe('microCompact MCP tool compaction', () => {
 })
 
 describe('estimateMessageTokens coverage', () => {
+  test('counts tokens from string content messages', async () => {
+    const { estimateMessageTokens } = await import('./microCompact.js')
+
+    // Real messages from the session can have string content (plain user prompt)
+    const messages: Message[] = [
+      { type: 'user', message: { content: 'Hello world this is a long user prompt that needs compression because it is over the threshold' } },
+      { type: 'assistant', message: { content: 'Hi there! I am happy to help you with your request today' } },
+    ]
+
+    const total = estimateMessageTokens(messages)
+    // Both messages have string content, so both should be counted (> 0)
+    expect(total).toBeGreaterThan(0)
+  })
+
   test('counts tokens across all block types including tool_result and tool_use', async () => {
     const { estimateMessageTokens } = await import('./microCompact.js')
 

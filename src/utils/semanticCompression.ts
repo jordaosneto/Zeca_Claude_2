@@ -86,10 +86,6 @@ function isCodeLike(text: string): boolean {
   return false
 }
 
-function hasUrls(text: string): boolean {
-  return /https?:\/\/|www\./.test(text)
-}
-
 function removeRedundantPhrases(text: string, preserveMeaning: boolean): string {
   if (preserveMeaning) {
     for (const [pattern, replacement] of REDUNDANT_PATTERNS) {
@@ -131,7 +127,6 @@ export function semanticCompress(
   const methods: CompressionMethod[] = []
   
   const isCode = preserveCode && isCodeLike(text)
-  const hasUrl = preserveUrls && hasUrls(text)
   
   if (!isCode) {
     if (config.aggressive) {
