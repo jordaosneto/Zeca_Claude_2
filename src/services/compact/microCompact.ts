@@ -541,14 +541,7 @@ function maybeTimeBasedMicrocompact(
  * Semantic compression check for tight contexts.
  */
 async function maybeSemanticCompression(messages: Message[]): Promise<MicrocompactResult | null> {
-  const totalTokens = messages.reduce((sum, m) => {
-    const content = typeof m.message?.content === 'string'
-      ? m.message.content
-      : Array.isArray(m.message?.content)
-        ? m.message.content.map(c => typeof c === 'object' && c !== null && 'text' in c ? (c as any).text : '').join(' ')
-        : ''
-    return sum + roughTokenCountEstimation(content)
-  }, 0)
+  const totalTokens = estimateMessageTokens(messages)
 
   const model = getMainLoopModel()
   const contextWindow = getContextWindowForModel(model)
@@ -579,14 +572,7 @@ async function maybeSemanticCompression(messages: Message[]): Promise<Microcompa
       compressedMessages.push(msg)
     }
 
-    const compressedTokens = compressedMessages.reduce((sum, m) => {
-      const content = typeof m.message?.content === 'string'
-        ? m.message.content
-        : Array.isArray(m.message?.content)
-          ? m.message.content.map(c => typeof c === 'object' && c !== null && 'text' in c ? (c as any).text : '').join(' ')
-          : ''
-      return sum + roughTokenCountEstimation(content)
-    }, 0)
+    const compressedTokens = estimateMessageTokens(compressedMessages)
 
     if (compressedTokens < totalTokens * 0.9) {
       return { messages: compressedMessages }

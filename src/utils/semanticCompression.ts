@@ -145,7 +145,7 @@ export function semanticCompress(
     compressed = compressFormatting(compressed)
     methods.push('formatting')
     
-    if (!hasUrl) {
+    if (!preserveMeaning) {
       compressed = compressRepeatedChars(compressed)
       methods.push('repeated_chars')
     }

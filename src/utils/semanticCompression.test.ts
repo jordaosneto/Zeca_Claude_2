@@ -90,20 +90,34 @@ version: 1.0`
     })
   })
 
-  describe('URL preservation with repeated characters', () => {
+  describe('preserve-meaning skips repeated-character compression', () => {
     test('preserves repeated chars in URLs like --- and v1000', () => {
       const text =
         'Check out https://example.com/releases/v1000/assets/foo---bar for the download'
       const result = compress(text)
       expect(result.compressed).toContain('https://example.com/releases/v1000/assets/foo---bar')
-      // The URL should appear exactly as-is, not compressed to v10 or foo-bar
       expect(result.compressed).toContain('v1000')
       expect(result.compressed).toContain('foo---bar')
     })
 
-    test('still compresses repeated chars when there is no URL', () => {
+    test('preserves non-URL identifiers with repeated chars like build-000123', () => {
+      const text = 'Check the build-000123 tag in release---candidate branch with flag --vvv'
+      const result = compress(text)
+      expect(result.compressed).toContain('build-000123')
+      expect(result.compressed).toContain('release---candidate')
+      expect(result.compressed).toContain('--vvv')
+    })
+
+    test('preserves repeated chars in conversational text like veeeeery', () => {
       const text = 'The foo---bar feature is veeeeery slow'
       const result = compress(text)
+      expect(result.compressed).toContain('foo---bar')
+      expect(result.compressed).toContain('veeeeery')
+    })
+
+    test('still compresses repeated chars when preserveMeaning is false', () => {
+      const text = 'The foo---bar feature is veeeeery slow'
+      const result = compress(text, false)
       expect(result.compressed).toContain('foo-bar')
       expect(result.compressed).toContain('very slow')
     })
