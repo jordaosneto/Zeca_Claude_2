@@ -556,20 +556,15 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
     return standardOptions
   }
 
-  if (getAdditionalModelOptionsCacheScope()?.startsWith('openai:')) {
-    const activeOpenAIOptions = getActiveOpenAIModelOptionsCache()
-    return [
-      getDefaultOptionForUser(fastMode),
-      ...(activeOpenAIOptions.length > 0
-        ? activeOpenAIOptions
-        : getScopedAdditionalModelOptions()),
-    ]
-  }
-
   // When a provider profile's env is applied, collect its models so they
-  // can be appended to the standard picker options below.
+  // can be appended to the picker options below.
   // We check PROFILE_ENV_APPLIED to avoid the ?? profiles[0] fallback in
   // getActiveProviderProfile which would affect users with inactive profiles.
+  //
+  // Hoisted above the local OpenAI-compatible early return because users with
+  // a local profile active (Ollama, lm-studio, etc.) still need the unified
+  // `/model` switcher to surface every other configured profile — otherwise
+  // they have to round-trip through `/provider`.
   const profileEnvApplied = process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED === '1'
   const profileModelOptions: ModelOption[] = []
   let activeProfileId: string | undefined
@@ -591,6 +586,17 @@ function getModelOptionsBase(fastMode = false): ModelOption[] {
   const inactiveProfileOptions: ModelOption[] = profileEnvApplied
     ? getInactiveProviderProfileOptions(activeProfileId)
     : []
+
+  if (getAdditionalModelOptionsCacheScope()?.startsWith('openai:')) {
+    const activeOpenAIOptions = getActiveOpenAIModelOptionsCache()
+    return [
+      getDefaultOptionForUser(fastMode),
+      ...(activeOpenAIOptions.length > 0
+        ? activeOpenAIOptions
+        : getScopedAdditionalModelOptions()),
+      ...inactiveProfileOptions,
+    ]
+  }
 
   // PAYG 1P API: Default (Sonnet) + Sonnet 1M + Opus 4.7 + Opus 4.6 + Opus 1M + Haiku
   if (getAPIProvider() === 'firstParty') {
