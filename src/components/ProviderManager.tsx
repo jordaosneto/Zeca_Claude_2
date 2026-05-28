@@ -1842,11 +1842,16 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
         description: metadata.description,
       }
     })
+    const deepSeekIndex = options.findIndex(
+      option => option.value === 'deepseek',
+    )
+    const codexOauthInsertIndex =
+      deepSeekIndex >= 0 ? deepSeekIndex + 1 : 7
 
     if (canUseCodexOAuth) {
       // Insert after DeepSeek so Codex OAuth keeps its established position
       // in the picker even with Gitlawb Opengateway pinned at the top.
-      options.splice(7, 0, {
+      options.splice(codexOauthInsertIndex, 0, {
         value: 'codex-oauth',
         label: (
           <Text>
@@ -1862,7 +1867,7 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     if (canUseXaiOAuth) {
       // Place xAI OAuth directly under Codex OAuth so both browser-sign-in
       // options group together visually.
-      options.splice(canUseCodexOAuth ? 8 : 7, 0, {
+      options.splice(codexOauthInsertIndex + (canUseCodexOAuth ? 1 : 0), 0, {
         value: 'xai-oauth',
         label: 'xAI OAuth (Grok)',
         description:
