@@ -1846,7 +1846,11 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
     if (canUseCodexOAuth) {
       // Insert after DeepSeek so Codex OAuth keeps its established position
       // in the picker even with Gitlawb Opengateway pinned at the top.
-      options.splice(7, 0, {
+      // Use a dynamic lookup so newly-added presets between Bankr and
+      // DeepSeek (e.g. cloudflare) don't shove DeepSeek under Codex OAuth.
+      const deepseekIndex = options.findIndex(opt => opt.value === 'deepseek')
+      const insertAfter = deepseekIndex >= 0 ? deepseekIndex + 1 : 7
+      options.splice(insertAfter, 0, {
         value: 'codex-oauth',
         label: (
           <Text>
@@ -1861,8 +1865,19 @@ export function ProviderManager({ mode, onDone }: Props): React.ReactNode {
 
     if (canUseXaiOAuth) {
       // Place xAI OAuth directly under Codex OAuth so both browser-sign-in
-      // options group together visually.
-      options.splice(canUseCodexOAuth ? 8 : 7, 0, {
+      // options group together visually. Anchor to Codex OAuth's live
+      // position — it shifts when presets like cloudflare are added — rather
+      // than a fixed index; fall back to just after DeepSeek when Codex OAuth
+      // is unavailable.
+      const codexIndex = options.findIndex(opt => opt.value === 'codex-oauth')
+      const deepseekIndex = options.findIndex(opt => opt.value === 'deepseek')
+      const xaiInsertAt =
+        codexIndex >= 0
+          ? codexIndex + 1
+          : deepseekIndex >= 0
+            ? deepseekIndex + 1
+            : 7
+      options.splice(xaiInsertAt, 0, {
         value: 'xai-oauth',
         label: 'xAI OAuth (Grok)',
         description:
