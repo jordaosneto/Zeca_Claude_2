@@ -111,6 +111,7 @@ async function waitForCondition(
 const PRESET_ORDER = [
   'Gitlawb Opengateway',
   'Anthropic',
+  'AI/ML API',
   'Alibaba Coding Plan (China)',
   'Alibaba Coding Plan',
   'Azure OpenAI',
