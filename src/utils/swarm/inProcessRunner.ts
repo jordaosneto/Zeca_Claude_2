@@ -1213,7 +1213,10 @@ export async function runInProcessTeammate(
             canShowPermissionPrompts: allowPermissionPrompts ?? true,
             forkContextMessages,
             querySource: 'agent:custom',
-            override: { abortController: currentWorkAbortController },
+            override: {
+              agentId: identity.agentId as AgentId,
+              abortController: currentWorkAbortController,
+            },
             model: modelWasToolSpecified
               ? (model as ModelAlias | undefined)
               : undefined,

@@ -248,6 +248,91 @@ function sleepMs(ms: number): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Scoped DNS dispatcher — per-request IPv4/IPv6 preference without mutating
+// global dns.setDefaultResultOrder. Uses a cached undici Agent whose
+// connect.lookup forces the declared address family.
+//
+// Works for both Node and Bun. Bun's native fetch ignores undici dispatchers,
+// so fetchWithProxyRetry routes through undici's own fetch when a dispatcher
+// is active. This keeps the original hostname in the URL for correct TLS
+// SNI/certificate validation while still forcing IPv4 resolution.
+// ---------------------------------------------------------------------------
+
+import type * as undici from 'undici'
+import { getTLSConnectOptions } from '../../utils/mtls.js'
+
+// Cache key combines dnsResultOrder + a stable hash of TLS options so that
+// a change in TLS config (e.g. in tests) produces a fresh agent.
+const dnsDispatcherCache = new Map<string, undici.Dispatcher>()
+
+/**
+ * Clear the DNS dispatcher cache. Called during environment changes.
+ */
+export function clearDnsDispatcherCache(): void {
+  dnsDispatcherCache.clear()
+}
+
+/**
+ * Returns a cached undici dispatcher that forces the declared DNS result
+ * order for its connections and, when TLS connect options are present,
+ * bakes them into the same agent so IPv4-first DNS and mTLS/custom CA
+ * both apply to the same request.
+ *
+ * Works for both Node and Bun runtimes. Under Bun, the dispatcher is
+ * consumed by undici's own fetch (not Bun's native fetch, which ignores
+ * dispatchers). fetchWithProxyRetry handles the routing.
+ *
+ * Returns `undefined` when no custom DNS behaviour is needed.
+ */
+function getDnsDispatcher(
+  dnsResultOrder: 'ipv4first' | 'verbatim' | undefined,
+): undici.Dispatcher | undefined {
+  if (!dnsResultOrder) return undefined
+
+  const tlsOpts = getTLSConnectOptions()
+  // Include a TLS sentinel in the cache key so a TLS-enabled agent is not
+  // returned to a caller that does not need TLS (and vice-versa).
+  const cacheKey = tlsOpts ? `${dnsResultOrder}+tls` : dnsResultOrder
+
+  const cached = dnsDispatcherCache.get(cacheKey)
+  if (cached) return cached
+
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const undiciMod = require('undici') as typeof undici
+    const dns = require('dns') as typeof import('dns')
+
+    const family = dnsResultOrder === 'ipv4first' ? 4 : 0
+
+    const agent = new undiciMod.Agent({
+      connect: {
+        // Merge TLS options (cert/key/ca) so that mTLS and IPv4-first DNS
+        // both apply through this single agent. Without this, a TLS-only
+        // dispatcher returned by getProxyFetchOptions() would shadow the
+        // scoped DNS dispatcher in fetchWithProxyRetry, silently dropping
+        // the IPv4 preference for enterprise TLS users.
+        ...tlsOpts,
+        lookup: (hostname, options, callback) => {
+          dns.lookup(hostname, { ...options, family }, callback)
+        },
+      },
+    })
+
+    dnsDispatcherCache.set(cacheKey, agent)
+    return agent
+  } catch {
+    // undici or dns not available — fall back to default behaviour
+    return undefined
+  }
+}
+
+// resolveIPv4ForBun was removed: rewriting the URL to an IP address broke
+// TLS SNI/certificate validation because Bun's fetch has no serverName
+// override. The unified approach now uses getDnsDispatcher() for both
+// Node and Bun, with fetchWithProxyRetry routing through undici's fetch
+// when a dispatcher is active under Bun.
+
+// ---------------------------------------------------------------------------
 // Types — minimal subset of Anthropic SDK types we need to produce
 // ---------------------------------------------------------------------------
 
@@ -2398,6 +2483,11 @@ class OpenAIShimMessages {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...filterAnthropicHeaders(shimConfig.headers),
+      // forceRequestHeaders: provider-declared static headers applied before
+      // auth injection. Providers use this for transport-layer workarounds
+      // (e.g. Accept-Encoding: identity for gateways with broken compression)
+      // without requiring host-matching logic in the shared shim.
+      ...shimConfig.forceRequestHeaders,
       ...this.defaultHeaders,
       ...filterAnthropicHeaders(options?.headers),
     }
@@ -2542,6 +2632,7 @@ class OpenAIShimMessages {
 
     let activeBaseUrl = request.baseUrl
     let requestUrl = buildRequestUrl(activeBaseUrl)
+    let transportUrl = requestUrl
     const attemptedLocalBaseUrls = new Set<string>([activeBaseUrl])
     let didRetryWithoutTools = false
 
@@ -2557,6 +2648,7 @@ class OpenAIShimMessages {
         attemptedLocalBaseUrls.add(candidateBaseUrl)
         activeBaseUrl = candidateBaseUrl
         requestUrl = buildRequestUrl(activeBaseUrl)
+        transportUrl = requestUrl
 
         logForDebugging(
           `[OpenAIShim] self-heal retry reason=${reason} method=POST from=${redactUrlForDiagnostics(previousUrl)} to=${redactUrlForDiagnostics(requestUrl)} model=${request.resolvedModel}`,
@@ -2667,13 +2759,24 @@ class OpenAIShimMessages {
         { level: 'warn' },
       )
 
+      const finalMessage = buildOpenAICompatibilityErrorMessage(
+        `OpenAI API error ${status}: ${errorBody}${rateHint}`,
+        failureWithUrl,
+      )
+
+      if (parsedBody && typeof parsedBody === 'object') {
+        const typedBody = parsedBody as Record<string, unknown>
+        if (typedBody.error && typeof typedBody.error === 'object') {
+          (typedBody.error as Record<string, unknown>).message = finalMessage
+        } else {
+          typedBody.message = finalMessage
+        }
+      }
+
       throw APIError.generate(
         status,
         parsedBody,
-        buildOpenAICompatibilityErrorMessage(
-          `OpenAI API error ${status}: ${errorBody}${rateHint}`,
-          failureWithUrl,
-        ),
+        finalMessage,
         responseHeaders,
       )
     }
@@ -2685,12 +2788,26 @@ class OpenAIShimMessages {
       : request.baseUrl.includes('localhost:11434') || request.baseUrl.includes('localhost:11435') ? 'ollama'
       : request.baseUrl.includes('anthropic') ? 'anthropic'
       : 'openai'
+
+    // Scoped DNS: when shimConfig.dnsResultOrder is 'ipv4first', force IPv4.
+    // Uses a cached undici Agent whose connect.lookup forces { family: 4 }.
+    // Avoids mutating global dns.setDefaultResultOrder, keeping DNS behaviour
+    // scoped. getDnsDispatcher merges TLS connect options (mTLS / custom CA)
+    // into the same agent so both IPv4 DNS and enterprise TLS apply together.
+    //
+    // Works for both Node and Bun: under Bun, fetchWithProxyRetry routes
+    // through undici's own fetch (not Bun's native fetch, which ignores
+    // dispatchers). The URL keeps the original hostname so TLS SNI and
+    // certificate validation work correctly.
+    const scopedDnsDispatcher = getDnsDispatcher(shimConfig.dnsResultOrder)
+
     const { correlationId, startTime } = logApiCallStart(provider, request.resolvedModel)
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         response = await fetchWithProxyRetry(
-          requestUrl,
+          transportUrl,
           buildFetchInit(),
+          { dispatcher: scopedDnsDispatcher },
         )
       } catch (error) {
         const isAbortError =
@@ -2773,7 +2890,7 @@ class OpenAIShimMessages {
               headers,
               body: stableStringifyJson(responsesBody),
               signal: options?.signal,
-            })
+            }, { dispatcher: scopedDnsDispatcher })
           } catch (error) {
             throwClassifiedTransportError(error, responsesUrl)
           }
@@ -2785,6 +2902,7 @@ class OpenAIShimMessages {
           const responsesFailure = classifyOpenAIHttpFailure({
             status: responsesResponse.status,
             body: responsesErrorBody,
+            url: responsesUrl,
           })
           let responsesErrorResponse: object | undefined
           try { responsesErrorResponse = JSON.parse(responsesErrorBody) } catch { /* raw text */ }
@@ -2803,6 +2921,7 @@ class OpenAIShimMessages {
       const failure = classifyOpenAIHttpFailure({
         status: response.status,
         body: errorBody,
+        url: requestUrl,
       })
 
       if (

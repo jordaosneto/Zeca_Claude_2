@@ -5,6 +5,8 @@ import { _resetKeepAliveForTesting } from '../../utils/proxy.js'
 import {
   fetchWithProxyRetry,
   isRetryableFetchError,
+  _resetUndiciFetchForTesting,
+  _setUndiciFetchForTesting,
 } from './fetchWithProxyRetry.js'
 
 type FetchType = typeof globalThis.fetch
@@ -23,6 +25,33 @@ function restoreEnv(key: 'HTTP_PROXY' | 'HTTPS_PROXY', value: string | undefined
   }
 }
 
+/**
+ * Create a mock fetch that captures the URL and init args.
+ * Works whether the caller uses globalThis.fetch or undici.fetch,
+ * since under Bun + dispatcher, fetchWithProxyRetry routes through undici.
+ */
+function createCapturingFetch() {
+  let capturedUrl: string | undefined
+  let capturedInit: RequestInit | undefined
+
+  const mockFn = (async (input: string | URL | Request, init?: RequestInit) => {
+    capturedUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    capturedInit = init
+    return new Response('ok')
+  }) as FetchType
+
+  // Inject the mock directly into the module's cached reference.
+  // This avoids mock.module('undici', ...) which is a process-wide
+  // persistent replacement that can leak into neighbouring test files.
+  _setUndiciFetchForTesting(mockFn)
+  globalThis.fetch = mockFn
+
+  return {
+    get url() { return capturedUrl },
+    get init() { return capturedInit },
+  }
+}
+
 beforeEach(async () => {
   await acquireSharedMutationLock('fetchWithProxyRetry.test.ts')
   process.env.HTTP_PROXY = 'http://127.0.0.1:15236'
@@ -32,6 +61,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   try {
+    _resetUndiciFetchForTesting()
     globalThis.fetch = originalFetch
     restoreEnv('HTTP_PROXY', originalEnv.HTTP_PROXY)
     restoreEnv('HTTPS_PROXY', originalEnv.HTTPS_PROXY)
@@ -107,4 +137,84 @@ test('fetchWithProxyRetry retries and disables keepalive after receiving a 504 r
   expect(calls).toHaveLength(2)
   expect((calls[0] as RequestInit).keepalive).toBeUndefined()
   expect((calls[1] as RequestInit).keepalive).toBe(false)
+})
+
+test('fetchWithProxyRetry applies scoped dispatcher when target URL is in NO_PROXY', async () => {
+  // Regression for: hasActiveProxy = Boolean(getProxyUrl()) was too broad.
+  // With HTTPS_PROXY set but NO_PROXY=opengateway.gitlawb.com, the request
+  // goes direct and MUST still receive the IPv4 scoped dispatcher.
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:15236'
+  process.env.NO_PROXY = 'opengateway.gitlawb.com'
+
+  const captured = createCapturingFetch()
+  const fakeDispatcher = { fake: true } as unknown as import('undici').Dispatcher
+
+  await fetchWithProxyRetry('https://opengateway.gitlawb.com/v1/chat', undefined, {
+    dispatcher: fakeDispatcher,
+  })
+
+  type CapturedInit = RequestInit & { dispatcher?: unknown; proxy?: string }
+  // The scoped dispatcher should have been applied since the URL is bypassed by NO_PROXY
+  expect((captured.init as CapturedInit).dispatcher).toBe(fakeDispatcher)
+  // The proxy option must NOT be present — bypassed requests must go direct
+  expect((captured.init as CapturedInit).proxy).toBeUndefined()
+
+  delete process.env.NO_PROXY
+})
+
+test('fetchWithProxyRetry passes proxy option and drops scoped dispatcher when URL is not in NO_PROXY', async () => {
+  // Complementary to the bypass test: when the URL is not excluded by NO_PROXY,
+  // the proxy env var should flow through and the scoped dispatcher must be dropped
+  // to avoid conflicting with the proxy tunnel's own DNS resolution.
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:15236'
+  delete process.env.NO_PROXY
+
+  let capturedInit: RequestInit | undefined
+  globalThis.fetch = (async (_input, init) => {
+    capturedInit = init
+    return new Response('ok')
+  }) as FetchType
+
+  const fakeDispatcher = { fake: true } as unknown as import('undici').Dispatcher
+
+  await fetchWithProxyRetry('https://api.example.com/v1/chat', undefined, {
+    dispatcher: fakeDispatcher,
+  })
+
+  type CapturedInit = RequestInit & { dispatcher?: unknown; proxy?: string }
+  // proxy should be forwarded to fetch since the URL is NOT bypassed
+  expect((capturedInit as CapturedInit).proxy).toBe('http://127.0.0.1:15236')
+  // the scoped dispatcher must be dropped — proxy tunnel handles DNS
+  expect((capturedInit as CapturedInit).dispatcher).toBeUndefined()
+})
+
+test('fetchWithProxyRetry preserves original hostname in URL for TLS SNI when dispatcher is used', async () => {
+  // Regression for TLS/SNI breakage: the old Bun path rewrote the URL from
+  // https://opengateway.gitlawb.com/... to https://<ipv4>/... which broke
+  // TLS certificate validation (SNI sent the IP, not the hostname).
+  // The fix keeps the original hostname URL and uses the dispatcher's
+  // custom DNS lookup to force IPv4 resolution at the transport layer.
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:15236'
+  process.env.NO_PROXY = 'opengateway.gitlawb.com'
+
+  const captured = createCapturingFetch()
+  const fakeDispatcher = { fake: true } as unknown as import('undici').Dispatcher
+
+  // Pass the original hostname URL — it should NOT be rewritten to an IP.
+  // The dispatcher handles IPv4 DNS resolution internally.
+  await fetchWithProxyRetry('https://opengateway.gitlawb.com/v1/chat/completions', undefined, {
+    dispatcher: fakeDispatcher,
+  })
+
+  // The URL must keep the original hostname — TLS SNI derives from the URL hostname,
+  // so rewriting to an IP would break certificate validation.
+  expect(captured.url).toBe('https://opengateway.gitlawb.com/v1/chat/completions')
+
+  type CapturedInit = RequestInit & { dispatcher?: unknown; proxy?: string }
+  // The scoped dispatcher must be applied — NO_PROXY matched the hostname
+  expect((captured.init as CapturedInit).dispatcher).toBe(fakeDispatcher)
+  // No proxy — bypassed by NO_PROXY
+  expect((captured.init as CapturedInit).proxy).toBeUndefined()
+
+  delete process.env.NO_PROXY
 })

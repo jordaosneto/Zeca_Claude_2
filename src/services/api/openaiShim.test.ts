@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test'
 import { acquireSharedMutationLock, releaseSharedMutationLock } from '../../test/sharedMutationLock.js'
 import { _clearRegistryForTesting, ensureIntegrationsLoaded, registerGateway } from '../../integrations/index.ts'
 import { applyProviderFlag } from '../../utils/providerFlag.ts'
 import { applyProviderProfileToProcessEnv } from '../../utils/providerProfiles.ts'
 import { createOpenAIShimClient } from './openaiShim.ts'
+import { _resetUndiciFetchForTesting } from './fetchWithProxyRetry.ts'
 
 type FetchType = typeof globalThis.fetch
 
@@ -171,17 +172,27 @@ beforeEach(async () => {
   delete process.env.BNKR_API_KEY
   delete process.env.BANKR_BASE_URL
   delete process.env.BANKR_MODEL
-  delete process.env.OPENROUTER_API_KEY
   delete process.env.DEEPSEEK_API_KEY
   delete process.env.MIMO_API_KEY
   delete process.env.OPENGATEWAY_API_KEY
   delete process.env.OPENGATEWAY_BASE_URL
   delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED
   delete process.env.CLAUDE_CODE_PROVIDER_PROFILE_ENV_APPLIED_ID
+
+  // Mock undici module so that when fetchWithProxyRetry requires it under Bun,
+  // it gets our capturing mock that delegates to globalThis.fetch.
+  mock.module('undici', () => ({
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    ...require('undici'),
+    fetch: (input: string | URL | Request, init?: RequestInit) => globalThis.fetch(input, init),
+  }))
+  _resetUndiciFetchForTesting()
 })
 
 afterEach(() => {
   try {
+    mock.restore()
+    _resetUndiciFetchForTesting()
     restoreEnv('OPENAI_BASE_URL', originalEnv.OPENAI_BASE_URL)
     restoreEnv('OPENAI_API_BASE', originalEnv.OPENAI_API_BASE)
     restoreEnv('OPENAI_API_KEY', originalEnv.OPENAI_API_KEY)
@@ -6187,4 +6198,198 @@ test('emits reasoning_effort from codex alias default when no override is passed
   })
 
   expect(requestBody?.reasoning_effort).toBe('high')
+})
+
+test('dnsResultOrder: ipv4first does not mutate global dns.getDefaultResultOrder', async () => {
+  // Regression test: the maintainer flagged that calling
+  // dns.setDefaultResultOrder('ipv4first') during an Opengateway request
+  // permanently changed DNS behaviour for all subsequent providers.
+  // The fix uses a scoped undici Agent with connect.lookup instead.
+  // This test proves the global DNS setting is never mutated.
+  const dns = await import('dns')
+  const originalOrder = dns.getDefaultResultOrder()
+
+  registerGateway({
+    id: 'dns-scope-test',
+    label: 'DNS Scope Test',
+    category: 'hosted',
+    defaultBaseUrl: 'https://dns-scope-test.example/v1',
+    defaultModel: 'test-model',
+    setup: {
+      requiresAuth: true,
+      authMode: 'api-key',
+      credentialEnvVars: ['OPENAI_API_KEY'],
+    },
+    transportConfig: {
+      kind: 'openai-compatible',
+      openaiShim: {
+        dnsResultOrder: 'ipv4first',
+      },
+    },
+  })
+
+  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENAI_BASE_URL = 'https://dns-scope-test.example/v1'
+  process.env.OPENAI_MODEL = 'test-model'
+
+  globalThis.fetch = (async () => {
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-dns',
+        model: 'test-model',
+        choices: [
+          {
+            message: { role: 'assistant', content: 'ok' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 },
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    )
+  }) as FetchType
+
+  const client = createOpenAIShimClient({ defaultHeaders: {} }) as OpenAIShimClient
+
+  await client.beta.messages.create({
+    model: 'test-model',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: false,
+  })
+
+  // The global DNS result order must be identical to what it was before the
+  // request. If getDnsDispatcher had used dns.setDefaultResultOrder instead
+  // of a scoped undici Agent, this assertion would fail.
+  expect(dns.getDefaultResultOrder()).toBe(originalOrder)
+})
+
+test('clearDnsDispatcherCache clears the internal agent cache without throwing', async () => {
+  const { clearDnsDispatcherCache } = await import('./openaiShim.js')
+  expect(() => clearDnsDispatcherCache()).not.toThrow()
+})
+
+test('dnsResultOrder: ipv4first preserves original hostname in URL under Bun', async () => {
+  // Regression test: Bun's fetch ignores undici dispatchers. The fix resolves this
+  // by routing through undici.fetch when a dispatcher is active, preserving the
+  // original URL hostname so TLS SNI and certificate validation function correctly.
+  
+  registerGateway({
+    id: 'bun-ipv4-test',
+    label: 'Bun IPv4 Test',
+    category: 'hosted',
+    defaultBaseUrl: 'https://bun-ipv4-test.example.com/v1',
+    defaultModel: 'test-model',
+    setup: {
+      requiresAuth: true,
+      authMode: 'api-key',
+      credentialEnvVars: ['OPENAI_API_KEY'],
+    },
+    transportConfig: {
+      kind: 'openai-compatible',
+      openaiShim: {
+        dnsResultOrder: 'ipv4first',
+      },
+    },
+  })
+
+  process.env.CLAUDE_CODE_USE_OPENAI = '1'
+  process.env.OPENAI_BASE_URL = 'https://bun-ipv4-test.example.com/v1'
+  process.env.OPENAI_MODEL = 'test-model'
+
+  let capturedUrl: string | undefined
+
+  globalThis.fetch = (async (input) => {
+    capturedUrl = input instanceof Request ? input.url : String(input)
+    return new Response(
+      JSON.stringify({
+        id: 'chatcmpl-bun-ipv4',
+        model: 'test-model',
+        choices: [
+          {
+            message: { role: 'assistant', content: 'ok' },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11 },
+      }),
+      { headers: { 'Content-Type': 'application/json' } },
+    )
+  }) as FetchType
+
+  const client = createOpenAIShimClient({ defaultHeaders: {} }) as OpenAIShimClient
+
+  await client.beta.messages.create({
+    model: 'test-model',
+    messages: [{ role: 'user', content: 'hello' }],
+    max_tokens: 64,
+    stream: false,
+  })
+
+  expect(capturedUrl).toBeDefined()
+  const parsedUrl = new URL(capturedUrl!)
+  // The URL must preserve the original hostname so TLS SNI verification works.
+  expect(parsedUrl.hostname).toBe('bun-ipv4-test.example.com')
+})
+
+test('IPv4 DNS forcing preserves the original hostname in the URL for TLS SNI and error classification', async () => {
+  // We mock fetch to intercept the request and return an Opengateway 401.
+  
+  try {
+    registerGateway({
+      id: 'opengateway-test',
+      label: 'Opengateway Test',
+      category: 'hosted',
+      defaultBaseUrl: 'https://opengateway.gitlawb.com/v1',
+      defaultModel: 'test-model',
+      setup: {
+        requiresAuth: true,
+        authMode: 'api-key',
+        credentialEnvVars: ['OPENGATEWAY_API_KEY'],
+      },
+      transportConfig: {
+        kind: 'openai-compatible',
+        openaiShim: {
+          dnsResultOrder: 'ipv4first',
+        },
+      },
+    })
+
+    process.env.CLAUDE_CODE_USE_OPENAI = '1'
+    process.env.OPENAI_BASE_URL = 'https://opengateway.gitlawb.com/v1'
+    process.env.OPENAI_MODEL = 'test-model'
+
+    let capturedUrl: string | undefined
+
+    globalThis.fetch = (async (input) => {
+      capturedUrl = input instanceof Request ? input.url : String(input)
+      
+      return new Response(JSON.stringify({ error: { message: 'api_key_required' } }), { 
+        status: 401 
+      })
+    }) as FetchType
+
+    const client = createOpenAIShimClient({ defaultHeaders: {} }) as OpenAIShimClient
+
+    try {
+      await client.beta.messages.create({
+        model: 'test-model',
+        messages: [{ role: 'user', content: 'hello' }],
+        max_tokens: 64,
+        stream: false,
+      })
+      expect.unreachable()
+    } catch (error: any) {
+      // Ensure the hostname was kept in the fetch URL (no rewrite to IP)
+      expect(capturedUrl).toContain('opengateway.gitlawb.com')
+      // Ensure the error message includes the Opengateway-specific auth hint,
+      // proving classifyOpenAIHttpFailure received the correct hostname.
+      expect(error.message).toContain('https://gitlawb.com/opengateway/keys')
+      expect(error.message).toContain('OPENGATEWAY_API_KEY')
+    }
+  } finally {
+    process.env.CLAUDE_CODE_USE_OPENAI = originalEnv.CLAUDE_CODE_USE_OPENAI
+    process.env.OPENAI_BASE_URL = originalEnv.OPENAI_BASE_URL
+    process.env.OPENAI_MODEL = originalEnv.OPENAI_MODEL
+  }
 })

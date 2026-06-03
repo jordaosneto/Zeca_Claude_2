@@ -1223,32 +1223,23 @@ class Project {
           ? getAgentTranscriptPath(asAgentId(entry.agentId!))
           : sessionFile
 
-        // For message entries, check if UUID already exists in current session.
-        // Skip dedup for agent sidechain LOCAL writes — they go to a separate
-        // file, and fork-inherited parent messages share UUIDs with the main
-        // session transcript. Deduping against the main session's set would
-        // drop them, leaving the persisted sidechain transcript incomplete
-        // (resume-of-fork loads a 10KB file instead of the full 85KB inherited
-        // context).
-        //
-        // The sidechain bypass applies ONLY to the local file write — remote
-        // persistence (session-ingress) uses a single Last-Uuid chain per
-        // sessionId, so re-POSTing a UUID it already has 409s and eventually
-        // exhausts retries → gracefulShutdownSync(1). See inc-4718.
-        const isNewUuid = !messageSet.has(entry.uuid)
-        if (isAgentSidechain || isNewUuid) {
-          // Enqueue write — appendToFile handles ENOENT by creating directories
-          void this.enqueueWrite(targetFile, entry)
-
-          if (!isAgentSidechain) {
-            // messageSet is main-file-authoritative. Sidechain entries go to a
-            // separate agent file — adding their UUIDs here causes recordTranscript
-            // to skip them on the main thread (line ~1270), so the message is never
-            // written to the main session file. The next main-thread message then
-            // chains its parentUuid to a UUID that only exists in the agent file,
-            // and --resume's buildConversationChain terminates at the dangling ref.
-            // Same constraint for remote (inc-4718 above): sidechain persisting a
-            // UUID the main thread hasn't written yet → 409 when main writes it.
+        // For message entries, check if UUID already exists.
+        // For agent sidechain LOCAL writes, check getAgentMessages to avoid duplicate
+        // writes when context messages are passed. For main session writes, check messageSet.
+        if (isAgentSidechain) {
+          // Key by resolved path so a session/subdirectory change for the same
+          // agentId correctly consults the new file instead of a stale cache entry.
+          const agentMessageSet = await getAgentMessages(targetFile)
+          if (!agentMessageSet.has(entry.uuid)) {
+            // Enqueue write — appendToFile handles ENOENT by creating directories
+            void this.enqueueWrite(targetFile, entry)
+            agentMessageSet.add(entry.uuid)
+          }
+        } else {
+          const isNewUuid = !messageSet.has(entry.uuid)
+          if (isNewUuid) {
+            // Enqueue write — appendToFile handles ENOENT by creating directories
+            void this.enqueueWrite(targetFile, entry)
             messageSet.add(entry.uuid)
 
             if (isTranscriptMessage(entry)) {
@@ -4100,11 +4091,30 @@ const getSessionMessages = memoize(
 )
 
 /**
- * Clear the memoized session messages cache.
+ * Gets message UUIDs for a specific agent sidechain transcript.
+ * Memoized by the resolved transcript path (not agentId alone) so that a
+ * session change or subdirectory switch for the same agentId correctly reads
+ * the new file rather than returning a stale UUID set from a previous sidechain.
+ */
+const getAgentMessages = memoize(
+  async (agentTranscriptPath: string): Promise<Set<UUID>> => {
+    try {
+      const { messages } = await loadTranscriptFile(agentTranscriptPath)
+      return new Set(messages.keys())
+    } catch {
+      return new Set<UUID>()
+    }
+  },
+  (agentTranscriptPath: string) => agentTranscriptPath,
+)
+
+/**
+ * Clear the memoized session and agent messages cache.
  * Call after compaction when old message UUIDs are no longer valid.
  */
 export function clearSessionMessagesCache(): void {
   getSessionMessages.cache.clear?.()
+  getAgentMessages.cache.clear?.()
 }
 
 /**
