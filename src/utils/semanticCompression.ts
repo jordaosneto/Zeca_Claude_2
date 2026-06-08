@@ -134,8 +134,10 @@ export function semanticCompress(
       methods.push('redundant_phrases')
     }
     
-    compressed = removeContextStatements(compressed)
-    if (compressed !== text) methods.push('obvious_context')
+    if (!preserveMeaning) {
+      compressed = removeContextStatements(compressed)
+      if (compressed !== text) methods.push('obvious_context')
+    }
     
     compressed = compressFormatting(compressed)
     methods.push('formatting')
