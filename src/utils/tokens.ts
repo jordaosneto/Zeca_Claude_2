@@ -159,6 +159,20 @@ export function getCurrentUsage(messages: Message[]): {
     const message = messages[i]
     const usage = message ? getTokenUsage(message) : undefined
     if (usage) {
+      // Providers that strip stream_options (e.g. MiMo, Gitlawb OpenGateway)
+      // cannot include usage in streaming responses. The shim initialises the
+      // message with {input_tokens:0, output_tokens:0, ...} and those values
+      // stay at zero for the whole turn. A real API response always has ≥ 1
+      // total token, so an all-zero record is a reliable signal that the
+      // provider did not report usage.
+      //
+      // Stop here and return null — do NOT fall back to an older assistant
+      // message. Falling back would surface stale data from a prior API call,
+      // which is especially misleading when the user switches providers
+      // mid-session (e.g. Anthropic → MiMo).
+      if (getTokenCountFromUsage(usage) === 0) {
+        return null
+      }
       return {
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -166,6 +180,7 @@ export function getCurrentUsage(messages: Message[]): {
         cache_read_input_tokens: usage.cache_read_input_tokens ?? 0,
       }
     }
+    // usage is undefined: non-assistant or synthetic message — keep walking.
   }
   return null
 }

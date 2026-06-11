@@ -1312,6 +1312,10 @@ async function* openaiStreamToAnthropic(
   let lastStopReason: 'tool_use' | 'max_tokens' | 'end_turn' | null = null
   let hasEmittedFinalUsage = false
   let hasProcessedFinishReason = false
+  // Accumulate the most recent non-undefined usage seen across all chunks.
+  // Some providers send usage in an early chunk before the finish_reason chunk;
+  // without this accumulator the message_delta would be emitted without usage.
+  let lastSeenUsage: Partial<AnthropicUsage> | undefined
   const streamState = createStreamState()
   let bufferedRawToolCallsText: string | null = null
 
@@ -1516,6 +1520,11 @@ async function* openaiStreamToAnthropic(
       }
 
       const chunkUsage = convertChunkUsage(chunk.usage)
+      // Keep a running record of the most recent usage seen across all chunks.
+      // Some providers emit usage in an early chunk before the finish_reason
+      // chunk arrives, so chunkUsage may be undefined at stop time even though
+      // we already observed real usage data earlier in the stream.
+      if (chunkUsage) lastSeenUsage = chunkUsage
 
       for (const choice of chunk.choices ?? []) {
         const delta = choice.delta
@@ -1795,6 +1804,14 @@ async function* openaiStreamToAnthropic(
           }
           lastStopReason = stopReason
 
+          // Only attach usage when this stop chunk actually carries it.
+          // Do NOT fall back to lastSeenUsage here: some providers emit an
+          // early/provisional usage chunk followed by a separate trailing
+          // empty-choices chunk with the real final totals. Emitting
+          // lastSeenUsage at stop time AND again at the trailing chunk would
+          // double-count both in addToTotalSessionCost. The in-loop post check
+          // below handles trailing chunks; the post-stream fallback handles
+          // providers that send no trailing chunk at all.
           yield {
             type: 'message_delta',
             delta: { stop_reason: stopReason, stop_sequence: null },
@@ -1808,14 +1825,14 @@ async function* openaiStreamToAnthropic(
 
       if (
         !hasEmittedFinalUsage &&
-        chunkUsage &&
+        (chunkUsage ?? lastSeenUsage) &&
         (chunk.choices?.length ?? 0) === 0 &&
         lastStopReason !== null
       ) {
         yield {
           type: 'message_delta',
           delta: { stop_reason: lastStopReason, stop_sequence: null },
-          usage: chunkUsage,
+          usage: (chunkUsage ?? lastSeenUsage)!,
         }
         hasEmittedFinalUsage = true
       }
@@ -1823,6 +1840,18 @@ async function* openaiStreamToAnthropic(
     }
   } finally {
     reader.releaseLock()
+  }
+
+  // Post-stream fallback: if a provider sent usage only in an early chunk
+  // (not the stop chunk, not a trailing empty-choices chunk), we still need
+  // to emit exactly one message_delta with that accumulated usage so the
+  // status-line and session-cost accounting see it.
+  if (!hasEmittedFinalUsage && lastSeenUsage && lastStopReason !== null) {
+    yield {
+      type: 'message_delta',
+      delta: { stop_reason: lastStopReason, stop_sequence: null },
+      usage: lastSeenUsage,
+    }
   }
 
   const stats = getStreamStats(streamState)
