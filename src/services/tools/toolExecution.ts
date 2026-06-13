@@ -616,40 +616,178 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/**
+ * Drop top-level keys whose value is exactly `null`. OpenAI's strict schema
+ * mode for tool inputs requires every property to appear in `required`; the
+ * documented escape hatch for originally-optional fields is `type: [<orig>,
+ * 'null']`, which makes the model emit `null` to indicate "not set". Zod
+ * schemas on the tool side type those fields as `T | undefined`, not `T |
+ * null`, so the null arrives and fails `safeParse` with a confusing
+ * "Invalid …" message before the tool even runs (#1264). Strip nulls so the
+ * field reaches the tool as missing, which is what the model intended.
+ *
+ * Built-in tools only. MCP servers are open-world: each carries its own
+ * JSON Schema (`inputJSONSchema`), which we forward verbatim through
+ * `src/services/mcp/client.ts`, and a server may legitimately treat `null`
+ * as a meaningful value or even require a nullable argument. Silently
+ * dropping the key here would make AJV/the server see "missing" instead of
+ * the model's intentional `null`. Skip MCP tools entirely and let their own
+ * schema validation decide.
+ *
+ * Top-level only — we don't crawl arrays or nested objects, because tools
+ * that genuinely structure their inputs do not currently use `null` as a
+ * meaningful sentinel anywhere. If that changes, narrow this to known
+ * optional fields per tool descriptor.
+ */
+function stripNullToolInputProperties(input: unknown): unknown {
+  if (!isRecord(input)) return input
+  let hasNull = false
+  for (const value of Object.values(input)) {
+    if (value === null) {
+      hasNull = true
+      break
+    }
+  }
+  // Preserve identity when there's nothing to strip — call sites
+  // (and tests) rely on `===`/`.toBe(input)` for the no-op path.
+  if (!hasNull) return input
+
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(input)) {
+    if (value === null) continue
+    cleaned[key] = value
+  }
+  return cleaned
+}
+
+/**
+ * Schema-aware top-level null strip for MCP tool inputs.
+ *
+ * Codex strict mode forces every MCP tool property into `required` and widens
+ * originally-optional fields to `type: [<orig>, 'null']` so the model can
+ * emit `null` to satisfy a slot it didn't intend to fill. But the MCP
+ * server's own AJV runs against the unmodified `inputJSONSchema`, where
+ * those fields are still typed narrowly (e.g. `limit?: number`). Forwarding
+ * the literal `null` produced by the strict-mode escape hatch surfaces as
+ * `data/limit must be number` before `callTool` ever runs.
+ *
+ * Resolution: only strip a top-level null when the original MCP schema (a)
+ * does not list the property as `required` AND (b) does not advertise `null`
+ * in its type. Required-nullable fields stay intact — the server asked for a
+ * null sentinel and we honour it. Optional-nullable fields are also kept,
+ * matching the same intent on the MCP side.
+ */
+function stripNullPropertiesAgainstMcpSchema(
+  input: unknown,
+  inputJSONSchema: Tool['inputJSONSchema'],
+): unknown {
+  if (!isRecord(input)) return input
+
+  // No schema → no information to make the call. Forward the input untouched,
+  // matching the prior MCP exemption — the server's own validator is the
+  // source of truth.
+  if (!inputJSONSchema || typeof inputJSONSchema !== 'object') return input
+
+  const schema = inputJSONSchema as Record<string, unknown>
+  const properties =
+    isRecord(schema.properties)
+      ? (schema.properties as Record<string, unknown>)
+      : null
+  const requiredSet = new Set(
+    Array.isArray(schema.required)
+      ? (schema.required as unknown[]).filter(
+          (k): k is string => typeof k === 'string',
+        )
+      : [],
+  )
+
+  const isOriginallyNullable = (propSchema: unknown): boolean => {
+    if (!isRecord(propSchema)) return false
+    const t = propSchema.type
+    if (t === 'null') return true
+    if (Array.isArray(t) && t.includes('null')) return true
+    return false
+  }
+
+  let hasStrippable = false
+  for (const [key, value] of Object.entries(input)) {
+    if (value !== null) continue
+    if (requiredSet.has(key)) continue
+    if (properties && isOriginallyNullable(properties[key])) continue
+    hasStrippable = true
+    break
+  }
+  if (!hasStrippable) return input
+
+  const cleaned: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(input)) {
+    if (
+      value === null &&
+      !requiredSet.has(key) &&
+      !(properties && isOriginallyNullable(properties[key]))
+    ) {
+      continue
+    }
+    cleaned[key] = value
+  }
+  return cleaned
+}
+
 export function normalizeToolInputForValidation(
-  tool: Pick<Tool, 'name'>,
+  tool: Pick<Tool, 'name' | 'isMcp' | 'inputJSONSchema'>,
   input: unknown,
 ): unknown {
-  if (!isRecord(input)) {
-    return input
+  // Generic top-level null strip first: Codex strict schemas widen optional
+  // fields to nullable type unions, so the model can emit `null` to indicate
+  // "not set" even though tool Zod schemas type optional as `T | undefined`.
+  // Strip nulls so the field reaches the tool as missing.
+  //
+  // MCP tools own their JSON Schema and may legitimately accept or require a
+  // `null` value, so we cannot blindly strip nulls there. But we also widen
+  // their optional fields to nullable on the Codex side (#1264), and the
+  // model uses that null sentinel for any field it didn't intend to fill —
+  // which the server-side AJV against the unmodified schema then rejects.
+  // For MCP, use schema-aware stripping: drop nulls only for properties that
+  // were originally optional AND non-nullable in `inputJSONSchema`, keeping
+  // required-nullable / optional-nullable fields intact. `mcp__` prefix
+  // mirrors isMcpTool() and the analytics gating elsewhere in this file.
+  const isMcp =
+    tool.isMcp === true || (typeof tool.name === 'string' && tool.name.startsWith('mcp__'))
+  const denulled = isMcp
+    ? stripNullPropertiesAgainstMcpSchema(input, tool.inputJSONSchema)
+    : stripNullToolInputProperties(input)
+
+  if (!isRecord(denulled)) {
+    return denulled
   }
 
   if (tool.name === FILE_READ_TOOL_NAME) {
-    // Codex strict tool schemas can emit placeholder pages: "" / null for
-    // non-PDF reads. Treat those the same as omission before zod validation.
-    const pages = input.pages
-    if (pages === null || (typeof pages === 'string' && pages.trim() === '')) {
-      const { pages: _pages, ...rest } = input
+    // Codex strict tool schemas can also emit placeholder pages: "" for
+    // non-PDF reads. The generic null strip above already handled `null`,
+    // so just guard against the empty-string variant here.
+    const pages = denulled.pages
+    if (typeof pages === 'string' && pages.trim() === '') {
+      const { pages: _pages, ...rest } = denulled
       return rest
     }
-    return input
+    return denulled
   }
 
   if (tool.name !== ASK_USER_QUESTION_TOOL_NAME) {
-    return input
+    return denulled
   }
 
-  if (Array.isArray(input.questions)) {
-    return input
+  if (Array.isArray(denulled.questions)) {
+    return denulled
   }
 
-  const { question, header, options, multiSelect, ...rest } = input
+  const { question, header, options, multiSelect, ...rest } = denulled
   if (
     typeof question !== 'string' ||
     typeof header !== 'string' ||
     !Array.isArray(options)
   ) {
-    return input
+    return denulled
   }
 
   return {
