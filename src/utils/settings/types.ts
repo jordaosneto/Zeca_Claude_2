@@ -742,6 +742,92 @@ export const SettingsSchema = lazySchema(() =>
         .optional()
         .catch(undefined)
         .describe('Persisted effort level for supported models.'),
+      localThinkingBudget: z
+        .object({
+          enabled: z
+            .boolean()
+            .optional()
+            .describe(
+              'Master switch. When absent or false, per-turn thinking control is ' +
+                'off and requests are unchanged. Only applies to local ' +
+                'OpenAI-compatible backends (llama.cpp / vLLM / Ollama).',
+            ),
+          backend: z
+            .enum(['llama.cpp', 'vllm', 'ollama'])
+            .optional()
+            .describe(
+              'Local inference backend. Required to distinguish llama.cpp from ' +
+                'vLLM (they share localhost ports). When omitted, Ollama is ' +
+                'auto-detected; otherwise the feature no-ops with a warning.',
+            ),
+          endpoint: z
+            .string()
+            .optional()
+            .describe(
+              'Base URL of the local inference endpoint. Required when the ' +
+                'endpoint is not auto-detected as local (e.g. bare hostnames ' +
+                'like "http://mamachine:8080/v1" or split-horizon DNS). ' +
+                'Anchors the backend opt-in to this specific origin so it ' +
+                'does not apply to other profiles after an endpoint switch.',
+            ),
+          budgetTokens: z
+            .object({
+              afterRoutineTool: z
+                .number()
+                .optional()
+                .describe(
+                  'Thinking-token budget on turns whose last action was a ' +
+                    'routine tool (LS/Glob/Grep or a mechanical Bash command). ' +
+                    '0 = suppress thinking entirely. Default 0. ' +
+                    'All backends honour 0 (suppress) vs non-zero (enable); ' +
+                    'only llama.cpp enforces the numeric cap.',
+                ),
+              normalTurn: z
+                .number()
+                .optional()
+                .describe(
+                  'Thinking-token budget on regular turns. Default 1024. ' +
+                    'llama.cpp: caps thinking to this many tokens. ' +
+                    'vLLM / Ollama: any non-zero value enables thinking (boolean on/off only).',
+                ),
+              complexTurn: z
+                .number()
+                .optional()
+                .describe(
+                  'Thinking-token budget on turns matching complexKeywords. ' +
+                    '-1 = unlimited. Default -1. ' +
+                    'llama.cpp: passes -1 (unlimited). ' +
+                    'vLLM / Ollama: any non-zero value enables thinking (boolean on/off only).',
+                ),
+            })
+            .optional()
+            .describe(
+              'Per-turn-category thinking-token budgets. ' +
+                'Numeric precision (e.g. normalTurn: 1024) is enforced only by llama.cpp. ' +
+                'vLLM and Ollama treat any non-zero value as "enable thinking" and 0 as "suppress".',
+            ),
+          complexKeywords: z
+            .array(z.string())
+            .optional()
+            .describe(
+              'Keywords that mark a user turn as complex (unlimited thinking). ' +
+                'Case-insensitive substring match. Has a sensible default list.',
+            ),
+          maxRoutineResultTokens: z
+            .number()
+            .optional()
+            .describe(
+              'Approximate token threshold for routine tool results. Results ' +
+                'larger than this are reclassified as normalTurn even if the ' +
+                'tool is otherwise routine (LS/Glob/Grep/mechanical Bash). ' +
+                'Estimated at 4 chars per token. Default 200.',
+            ),
+        })
+        .optional()
+        .describe(
+          'Adaptive per-turn thinking budget for local reasoning models. ' +
+            'Opt-in; off unless enabled is true.',
+        ),
       advisorModel: z
         .string()
         .optional()
