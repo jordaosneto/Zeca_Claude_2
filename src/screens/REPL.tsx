@@ -171,7 +171,7 @@ import { deserializeMessages } from '../utils/conversationRecovery.js';
 import { extractReadFilesFromMessages, extractBashToolsFromMessages } from '../utils/queryHelpers.js';
 import { resetMicrocompactState } from '../services/compact/microCompact.js';
 import { runPostCompactCleanup } from '../services/compact/postCompactCleanup.js';
-import { applyToolResultReplacementsToMessages, provisionContentReplacementState, reconstructContentReplacementState, type ContentReplacementRecord } from '../utils/toolResultStorage.js';
+import { applyToolResultReplacementsToMessages, createContentReplacementState, provisionContentReplacementState, pruneContentReplacementState, reconstructContentReplacementState, type ContentReplacementRecord } from '../utils/toolResultStorage.js';
 import { partialCompactConversation } from '../services/compact/compact.js';
 import type { LogOption } from '../types/logs.js';
 import type { AgentColorName } from '../tools/AgentTool/agentColorManager.js';
@@ -1547,10 +1547,14 @@ export function REPL({
 
   // Aggregate tool result budget: per-conversation decision tracking.
   // When the GrowthBook flag is on, query.ts enforces the budget; when
-  // off (undefined), enforcement is skipped entirely. Stale entries after
-  // /clear, rewind, or compact are harmless (tool_use_ids are UUIDs, stale
-  // keys are never looked up). Memory is bounded by total replacement count
-  // × ~2KB preview over the REPL lifetime — negligible.
+  // off (undefined), enforcement is skipped entirely.
+  // IMPORTANT: This state MUST be cleared whenever the live message history is
+  // truncated. /clear resets it in clear.ts (slash-command path) and in the
+  // two REPL-owned clearConversation call sites below; rewind resets it in
+  // rewindConversationTo. Failing to reset causes stale seenIds/replacements
+  // to accumulate across sessions and grow the heap without bound (#1454).
+  // After compact, pruneContentReplacementState() evicts pre-compact entries
+  // so they don't grow across long sessions (#1258).
   //
   // Lazy init via useState initializer — useRef(expr) evaluates expr on every
   // render (React ignores it after first, but the computation still runs).
@@ -2673,6 +2677,20 @@ export function REPL({
         } else {
           setMessages(() => [newMessage]);
         }
+        // Prune stale entries from ContentReplacementState to prevent unbounded
+        // memory growth. After compaction, pre-compact messages are dropped from
+        // the live store, but seenIds/replacements retain every tool_use_id ever
+        // seen — UUIDs that are never looked up again. In long sessions with many
+        // compaction cycles (e.g. 3+ hours, issue #1258) these accumulate into
+        // tens of thousands of entries, each replacement value ~2 KB of text.
+        // messagesRef.current is updated synchronously by the setMessages wrapper
+        // above, so it already reflects the post-compact surviving messages.
+        if (contentReplacementStateRef.current) {
+          pruneContentReplacementState(
+            contentReplacementStateRef.current,
+            messagesRef.current,
+          );
+        }
         // Bump conversationId so Messages.tsx row keys change and
         // stale memoized rows remount with post-compact content.
         setConversationId(randomUUID());
@@ -2801,6 +2819,19 @@ export function REPL({
         setConversationId(randomUUID());
         if (feature('PROACTIVE') || feature('KAIROS')) {
           proactiveModule?.setContextBlocked(false);
+        }
+        // Prune stale entries from ContentReplacementState (same reason as the
+        // auto-compact handler above — seenIds/replacements grow unboundedly
+        // without pruning after compaction, contributing to #1258 OOM).
+        // NOTE: use `newMessages` (the post-compact set), NOT messagesRef.current.
+        // onQuery prepends newMessages to existing messages via setMessages before
+        // calling onQueryImpl, so messagesRef.current still holds the full
+        // pre-compact history at this point — pruning against it would evict nothing.
+        if (contentReplacementStateRef.current) {
+          pruneContentReplacementState(
+            contentReplacementStateRef.current,
+            newMessages,
+          );
         }
       }
       resetLoadingState();
@@ -3111,6 +3142,11 @@ export function REPL({
           setAppState,
           setConversationId
         });
+        // Reset ContentReplacementState so stale seenIds/replacements don't leak
+        // after /clear drops all messages. See fix(memory): reset on /clear and rewind.
+        if (contentReplacementStateRef.current) {
+          contentReplacementStateRef.current = createContentReplacementState();
+        }
         haikuTitleAttemptedRef.current = false;
         setHaikuTitle(undefined);
         bashTools.current.clear();
@@ -3712,6 +3748,11 @@ export function REPL({
       rewindToMessageIndex: messageIndex
     });
     setMessages(prev.slice(0, messageIndex));
+    // Reset ContentReplacementState so stale seenIds/replacements don't leak
+    // after rewind truncates history. See fix(memory): reset on /clear and rewind.
+    if (contentReplacementStateRef.current) {
+      contentReplacementStateRef.current = createContentReplacementState();
+    }
     resetAutoCompactTracking();
     // Careful, this has to happen after setMessages
     setConversationId(randomUUID());
@@ -4796,6 +4837,11 @@ export function REPL({
                 setAppState,
                 setConversationId
               });
+              // Reset ContentReplacementState so stale seenIds/replacements don't leak
+              // after /clear drops all messages. See fix(memory): reset on /clear and rewind.
+              if (contentReplacementStateRef.current) {
+                contentReplacementStateRef.current = createContentReplacementState();
+              }
               haikuTitleAttemptedRef.current = false;
               setHaikuTitle(undefined);
               bashTools.current.clear();
@@ -4962,6 +5008,20 @@ export function REPL({
               proactiveModule?.setContextBlocked(false);
             }
             setConversationId(randomUUID());
+            // Prune ContentReplacementState so stale tool_use_ids from
+            // compacted messages don't accumulate (#1258). postCompact is
+            // the definitive post-compact message set for both the fullscreen
+            // 'from' path (which keeps some scrollback) and the 'up_to' path.
+            // messagesRef.current is updated synchronously by the setMessages
+            // wrapper above, so it already reflects the post-compact slice
+            // for the non-fullscreen path — but using postCompact directly is
+            // unambiguous and correct for both branches.
+            if (contentReplacementStateRef.current) {
+              pruneContentReplacementState(
+                contentReplacementStateRef.current,
+                postCompact,
+              );
+            }
             runPostCompactCleanup(context.options.querySource);
             if (direction === 'from') {
               const r = textForResubmit(message);

@@ -380,12 +380,15 @@ export function isPersistError(
  *     byte-identical, cannot fail.
  *
  * Lifecycle: one instance per conversation thread, carried on ToolUseContext.
- * Main thread: REPL provisions once, never resets — stale entries after
- * /clear, rewind, resume, or compact are never looked up (tool_use_ids are
- * UUIDs) so they're harmless. Subagents: createSubagentContext clones the
- * parent's state by default (cache-sharing forks like agentSummary need
- * identical decisions), or resumeAgentBackground threads one reconstructed
- * from sidechain records.
+ * Main thread: REPL provisions once at startup or resume. It MUST be reset
+ * (seenIds and replacements cleared) whenever the live message history is
+ * truncated — /clear (clear.ts), rewind (REPL.tsx rewindConversationTo) — so
+ * that stale tool_use_id keys do not accumulate across sessions and grow the
+ * heap without bound. After compact, pruneContentReplacementState() evicts
+ * pre-compact entries that are no longer in the surviving message store
+ * (#1258, #1454). Subagents: createSubagentContext clones the parent's state
+ * by default (cache-sharing forks like agentSummary need identical decisions),
+ * or resumeAgentBackground threads one reconstructed from sidechain records.
  */
 export type ContentReplacementState = {
   seenIds: Set<string>
@@ -394,6 +397,53 @@ export type ContentReplacementState = {
 
 export function createContentReplacementState(): ContentReplacementState {
   return { seenIds: new Set(), replacements: new Map() }
+}
+
+/**
+ * Prune stale entries from a ContentReplacementState after compaction.
+ *
+ * After auto-compact or /compact, pre-compaction messages are dropped from
+ * the live message store. The seenIds Set and replacements Map continue to
+ * hold entries for every tool_use_id from those dropped messages — UUIDs
+ * that will never be looked up again. In a long-running session with many
+ * compaction cycles, these accumulate unboundedly, contributing to heap
+ * growth (each replacement value is ~2 KB of preview text).
+ *
+ * This function evicts every entry whose tool_use_id is not present in
+ * the surviving post-compact messages, resetting the maps to only the
+ * IDs that are still relevant. It mutates the state in place to match
+ * the call convention used by enforceToolResultBudget (see comment on
+ * that function's @param state).
+ *
+ * Call this immediately after the message store is pruned to the
+ * post-compact slice (i.e. right after isCompactBoundaryMessage fires
+ * in the REPL message handler, and after mutableMessages.splice in the
+ * SDK/QueryEngine compact_boundary case).
+ */
+export function pruneContentReplacementState(
+  state: ContentReplacementState,
+  survivingMessages: Message[],
+): void {
+  // Collect all tool_use_ids still present in the surviving messages.
+  const surviving = new Set(
+    collectCandidatesByMessage(survivingMessages)
+      .flat()
+      .map(c => c.toolUseId),
+  )
+
+  // Evict seenIds entries that no longer exist in the message store.
+  for (const id of state.seenIds) {
+    if (!surviving.has(id)) {
+      state.seenIds.delete(id)
+    }
+  }
+
+  // Evict replacements entries (typically larger: UUID → ~2 KB preview).
+  for (const id of state.replacements.keys()) {
+    if (!surviving.has(id)) {
+      state.replacements.delete(id)
+    }
+  }
 }
 
 /**
