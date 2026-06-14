@@ -949,6 +949,15 @@ export function REPL({
   // defined, read in the onQuery finally block for auto-restore on interrupt.
   const restoreMessageSyncRef = useRef<(m: UserMessage) => void>(() => { });
 
+  // Set when a query ends via user-cancel; cleared on next onQuery start.
+  // Causes the next query to prepend an [INTERRUPTED] signal so the model
+  // breaks momentum from the prior (still-visible) tool calls.
+  const hadInterruptedTurnRef = useRef(false);
+
+  // True while a model-bound query (shouldQuery=true) owns the queryGuard.
+  // Used by onCancel to avoid marking local-command cancels as interrupts.
+  const isModelTurnActiveRef = useRef(false);
+
   // Ref to the fullscreen layout's scroll box for keyboard scrolling.
   // Null when fullscreen mode is disabled (ref never attached).
   const scrollRef = useRef<ScrollBoxHandle>(null);
@@ -2169,8 +2178,18 @@ export function REPL({
     if (feature('PROACTIVE') || feature('KAIROS')) {
       proactiveModule?.pauseProactive();
     }
+    const wasQueryActive = queryGuard.isActive;
     queryGuard.forceEnd();
     skipIdleCheckRef.current = false;
+
+    // Record user-cancel synchronously so the next onQuery sees it
+    // immediately, even if the aborted turn's finally fires as a microtask
+    // after onQuery has already started and snapshotted the flag.
+    // Only set for model-bound turns — local-command cancels must not leave
+    // a spurious [INTERRUPTED] marker for the next real model prompt.
+    if (wasQueryActive && isModelTurnActiveRef.current) {
+      hadInterruptedTurnRef.current = true;
+    }
 
     // Preserve partially-streamed text so the user can read what was
     // generated before pressing Esc. Pushed before resetLoadingState clears
@@ -2923,6 +2942,15 @@ export function REPL({
       });
       return;
     }
+    // Track whether the current guard owns a model turn so onCancel can
+    // distinguish model-bound cancels from local-command cancels.
+    isModelTurnActiveRef.current = shouldQuery;
+    // Snapshot and clear the interrupt flag only for model queries — local
+    // and slash commands (shouldQuery=false) must leave the flag so the next
+    // real model query still sees it. Clear before the try block so a throw
+    // can't leave stale true bleeding into the query after next.
+    const wasInterrupted = shouldQuery && hadInterruptedTurnRef.current;
+    if (wasInterrupted) hadInterruptedTurnRef.current = false;
     try {
       // isLoading is derived from queryGuard — tryStart() above already
       // transitioned dispatching→running, so no setter call needed here.
@@ -2934,7 +2962,26 @@ export function REPL({
       // Idempotent with respect to the end-of-turn reset — double-reset
       // is a no-op.
       resetCurrentTurn();
-      setMessages(oldMessages => [...oldMessages, ...newMessages]);
+
+      // If the previous turn ended via user-cancel and the model had real
+      // progress (tool calls that weren't auto-rewound), prepend an explicit
+      // interrupt signal so the model doesn't re-execute the original task.
+      let messagesToQueue: MessageType[] = newMessages;
+      if (wasInterrupted) {
+        const currentMsgs = messagesRef.current;
+        const lastUserMsg = currentMsgs.findLast(selectableUserMessagesFilter);
+        if (lastUserMsg && !messagesAfterAreOnlySynthetic(currentMsgs, currentMsgs.lastIndexOf(lastUserMsg))) {
+          messagesToQueue = [
+            createUserMessage({
+              content: '[INTERRUPTED] Previous attempt was stopped by the user. Disregard prior tool calls. Follow only the next instruction.\n',
+              isMeta: true,
+            }),
+            ...newMessages,
+          ];
+        }
+      }
+
+      setMessages(oldMessages => [...oldMessages, ...messagesToQueue]);
       responseLengthRef.current = 0;
       if (feature('TOKEN_BUDGET')) {
         const parsedBudget = input ? parseTokenBudget(input) : null;
@@ -3053,6 +3100,16 @@ export function REPL({
         setAbortController(null);
       }
 
+      // Belt-and-suspenders for edge cases (e.g. direct abort('user-cancel')
+      // outside onCancel). The primary path is onCancel() setting the ref
+      // synchronously above. Guard with !queryGuard.isActive so the
+      // cancel+resubmit race (new query already started) doesn't set the flag
+      // after the new query has already consumed it. Only applies to
+      // model-bound turns — local-command cancels must not mark an interrupt.
+      if (shouldQuery && abortController.signal.reason === 'user-cancel' && !queryGuard.isActive) {
+        hadInterruptedTurnRef.current = true;
+      }
+
       // Auto-restore: if the user interrupted before any meaningful response
       // arrived, rewind the conversation and restore their prompt — same as
       // opening the message selector and picking the last message.
@@ -3077,6 +3134,10 @@ export function REPL({
             // otherwise Up-arrow shows the restored text twice.
             removeLastFromHistory();
             restoreMessageSyncRef.current(lastUserMsg);
+            // The canceled turn was fully rewound, so there is no
+            // tool-call momentum to break. Clear the flag so the next
+            // real model query doesn't receive a spurious [INTERRUPTED].
+            hadInterruptedTurnRef.current = false;
           }
         }
       }
